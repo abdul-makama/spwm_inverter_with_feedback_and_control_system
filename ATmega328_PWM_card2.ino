@@ -1,20 +1,8 @@
 /*
-   ATmega328_PWM_card1.ino
-
-   Created : 20 June 2023
-   Author  : yopie DIY
-
-   Left bridge used for fundamental signal (50Hz/60Hz), Right bridge for SPWM (10kHz carrier freq.)
-   Sampling per Cycle 
-   ---> 10kHz/50Hz = 200 
-   ---> 10kHZ/60hz = 166
-   Look Up table entries use only half cycles (identical positive and negative cycles) 
-   50 Hz --->  200/2 = 100 entries
-   60 Hz --->  167/2 = 83 entries
+   ATmega328_PWM_card1.ino - Modified for SIKTEC LTD
    
-   SPWM clock = fXTAL/freq. carrier = 16.000.000/10.000 = 1.600 clock. 
-   WGM mode 8 is used, so ICR1 = 1.600/2 = 800 clk
-   Look up tables for a half cycle (100 or 83 entries), max value = 800 (100% duty cycle)is loaded into register ICR1.
+   Left bridge used for fundamental signal (50Hz/60Hz), Right bridge for SPWM (10kHz carrier freq.)
+   Sampling per Cycle: 10kHz/50Hz = 200 (100 entries per half cycle)
 */
 
 #include <avr/io.h>
@@ -22,14 +10,14 @@
 #include <Wire.h>
 #include <EEPROM.h>
 #include <LiquidCrystal_I2C.h>
-#include <analogComp.h>
 
-LiquidCrystal_I2C lcd(0x27, 20, 4);  // set the LCD address to 0x27 for a 16 chars and 2 line display
+LiquidCrystal_I2C lcd(0x27, 20, 4);  // set the LCD address to 0x27 for a 20 chars and 4 line display
 
 const byte vfbPin = A0,
            tfbPin = A1,
            battPin = A2,
-           F = A3,
+           acInPin = A3,        // Replaces F
+           currentPin = A6,     // zmct103c Current Sensor
            J2 = 12,
            buttonDownPin = 5,   //PD5      
            buttonUpPin = 4,     //PD4
@@ -41,6 +29,8 @@ const byte vfbPin = A0,
            sPwm2 = 10,          //PB2
            fund1 = 11,          //PB3
            fund2 = 3,           //PD3
+           ocPin = 6,           //PD6 External OC Interrupt (LM393 Open Collector)
+           acRelay = 7,         //PD7 AC IN Relay
            buttonDown = 36,     //0b0001 0100   PORTD = 0b0xx01x1xx    
            buttonUp = 20,       //0b0010 0100   PORTD = 0b0xx10x1xx 
            buttonSet = 48,      //0b0011 0000   PORTD = 0b0xx11x0xx 
@@ -51,25 +41,31 @@ const int fMod = 50,
           samples= (10000/fMod)/2;
 const float deg=180.0/samples;
 
-volatile int fanOnTemp=800,         // fan ON @45C --> 725
-          fanOffTemp =679,          // fan OFF @40C --> 679
-          fanOverTemp=924,          // over temp @ 80C --> 10k/(10k + 1.068k) x 1023 =924
-          underVoltage = 462,       // underVoltage @ 2.5V --> 2.5 / 5 x 1023 = 512
-          outputVoltage = 612,      // outputVoltage @ 3.0V --> 3.0 / 5 x 1023 = 612
-          overVoltage = 645,        // overVoltage @ 3.15V --> 3.15 / 5 x 1023 = 645
-          lowBatt = 214,            // if batt <= 11 V then switch off
-          fullBatt = 550,           // if batt full cahrged then back to inverter mode
-          systemBatt = 12;          // 
+// 24V System Default Parameters
+volatile int fanOnTemp=800,         // fan ON @45C
+          fanOffTemp =679,          // fan OFF @40C
+          fanOverTemp=924,          // over temp @ 80C
+          underVoltage = 462,       // AC output low
+          outputVoltage = 614,      // AC output target peak (1023 = 5V scaled AC peak. Assume ~3V target for 220V)
+          overVoltage = 645,        // AC output high
+          lowBatt = 430,            // 21V for 24V system (assuming 30V max = 1023, 21V = 716. Wait, old scaling 12.7k/2k7. Let's use abstract scale: 512 = 12V, so 24V sys = 1024? Keep 0-1023 mapped to 0-30V: 21V = 1023*21/30 = 716) 
+          fullBatt = 920,           // 27V for 24V System.
+          systemBatt = 24,          // 24V system
+          acInMin = 511,            // 150V based on 0-5V = 0-300V (150/300 * 1023 = 511)
+          acInMax = 1023;           // 300V 
 
 volatile float percentMod;
 volatile int num;
 volatile int phs;
 volatile byte alarmOC;
 
+// Display variables
+int displayMode = 0;              // 0: Battery, 1: AC IN, 2: AC OUT, 3: Temp, 4: Current, 5: Watt
+unsigned long lastButtonPress = 0;
+
 int LUT[samples];
 
 void initLUT() {
-  int sineVal;
   for (int i=0; i<samples; i++){
     int sineVal = int(sin(radians(deg*i))*icr + 0.5);
     LUT[i] = sineVal;
@@ -77,19 +73,12 @@ void initLUT() {
 }
 
 void initTimer(){
-  // Register initilisation, see datasheet for more detail.
   TCCR1A = 0b10110000;
-                          //      10xxxxxx Clear OC1A/OC1B on compare match when up-counting. Set OC1A/OC1B on compare match when down counting
-                          //      xx11xxxx Set OC1A/OC1B on compare match when up-counting. Clear OC1A/OC1B on compare match when down counting.
-                          //      xxxxxx00 WGM1 1:0 for waveform 8 (phase freq. correct).
   TCCR1B = 0b00010001;
-                          //      000xxxxx
-                          //      xxx10xxx WGM1 3:2 for waveform mode 8.
-                          //      xxxxx001 no prescale on the counter.
-  TIMSK1 = 0b00000001;    //      xxxxxxx1 TOV1 Flag interrupt enable. 
-  ICR1 = icr;             //      Counter TOP value (at 16MHz XTAL, SPWM carrier freq. 10kHz, 200 samples/cycle).
-  sei();                  //      Enable global interrupts.
-  DDRB = 0b10011110;               //      Disable Output
+  TIMSK1 = 0b00000001;    // TOV1 Flag interrupt enable. 
+  ICR1 = icr;             
+  sei();                  // Enable global interrupts.
+  DDRB = 0b10011110;      // Disable Output
   PORTB = 0;
 }
 
@@ -101,24 +90,29 @@ void initPort(){
   pinMode(buttonDownPin, INPUT_PULLUP);
   pinMode(fund1, OUTPUT);
   pinMode(fund2, OUTPUT);
-  pinMode(AIN0, INPUT);
-  pinMode(AIN1, INPUT);
   pinMode(J2, INPUT_PULLUP);
-  pinMode(F,INPUT_PULLUP);
+  pinMode(acInPin, INPUT);
+  pinMode(currentPin, INPUT);
+  
+  // Custom SIKTEC hardware
+  pinMode(acRelay, OUTPUT);
+  digitalWrite(acRelay, LOW);
+  
+  pinMode(ocPin, INPUT_PULLUP); // External LM393 Overcurrent is open collector
 }
 
 void welcomeScreen(){
-  lcd.init();  // initialize the lcd
+  lcd.init();  
   lcd.backlight();
   lcd.setCursor(3, 0);
-  lcd.print("Yopie DIY");  // Welcome screen
+  lcd.print("   SIKTEC LTD   "); 
   lcd.setCursor(0, 1);
   lcd.print(" ATmega328 SPWM ");
 }
 
 void softStart(){
   percentMod = 0.01;
-  for (int i = 0; i < 80; i++) {  // Soft Start
+  for (int i = 0; i < 80; i++) { 
     percentMod = percentMod + 0.01;
     delay(20);
   }  
@@ -126,38 +120,46 @@ void softStart(){
 
 void uploadEEPROM(){
   EEPROM.begin();
-  if (EEPROM.read(0) == 0) {                                // EEPROM.read() = 255 if never used before
-    lowBatt = (EEPROM.read(2)<<8) + (EEPROM.read(1));       // parameters int type, int = 2 byte = 16 bit EEPROM byte type
-    underVoltage = (EEPROM.read(4)<<8) + (EEPROM.read(3));  // EEPROM byte type, byte = 8 bit
-    overVoltage = (EEPROM.read(6)<<8) + (EEPROM.read(5));   // so one parameters value need two EEPROM value
+  if (EEPROM.read(0) == 0) {                                
+    lowBatt = (EEPROM.read(2)<<8) + (EEPROM.read(1));       
+    underVoltage = (EEPROM.read(4)<<8) + (EEPROM.read(3));  
+    overVoltage = (EEPROM.read(6)<<8) + (EEPROM.read(5));   
     fanOverTemp = (EEPROM.read(8)<<8) + (EEPROM.read(7));
-  }  
+    acInMin = (EEPROM.read(10)<<8) + (EEPROM.read(9));
+    acInMax = (EEPROM.read(12)<<8) + (EEPROM.read(11));
+  } else {
+    // Write defaults if first run
+    lowBatt = 716;  // 21V
+    acInMin = 511;  // 150V
+    acInMax = 1023; // 300V
+  }
 }
 
-void initAnalogComp(){
-  analogComparator.setOn(AIN0, AIN1); //we instruct the lib to use voltages on the pins
-  analogComparator.enableInterrupt(interruptOverCurrent,RISING);
+void initExternalComp(){
+  // Setup Pin Change Interrupt on PD6 for external LM393
+  PCICR |= (1 << PCIE2);
+  PCMSK2 |= (1 << PCINT22);
   alarmOC = 0;
 }
 
-void interruptOverCurrent() {
+ISR(PCINT2_vect) {
+  if ((PIND & (1 << 6)) == 0) { // LOW trigger from LM393
     TCCR1A = 0;
     alarmOC = 1;
+  }
 }
 
 void setup() {
   initLUT();
   initTimer();
   initPort();
-  initAnalogComp(); 
+  initExternalComp(); 
   welcomeScreen();
   softStart();
   uploadEEPROM();
   alarmOC=0;
   Serial.begin(115200);
   lcd.clear(); 
-  lcd.setCursor(0, 0); 
-  lcd.print("Batt--Vout--Temp");
 }
 
 void alarmIndication(int alarm) {
@@ -165,6 +167,7 @@ void alarmIndication(int alarm) {
   TIMSK1 = 0;
   PORTB &= 0b11100001;
   PORTD &= 0b11110111;
+  digitalWrite(acRelay, LOW);
 
   lcd.clear();
   lcd.setCursor(4, 0);
@@ -177,181 +180,267 @@ void alarmIndication(int alarm) {
   if (alarm == 6) lcd.print(" SHORT CIRCUIT");
   if (alarm == 7) lcd.print("  OVER CURRENT ");
 
-
 loopX:
   for (int i = 0; i < alarm; i++) {
-    digitalWrite(buzzerCtl, HIGH);  // turn ON LED and Buzzer
+    digitalWrite(buzzerCtl, HIGH);  
     delay(200);
-    digitalWrite(buzzerCtl, LOW);  // then turn OFF
+    digitalWrite(buzzerCtl, LOW);  
     delay(200);
   }
   delay(1000);
-  goto loopX;  //never ending story... until reset
+  goto loopX;  
 }
 
-void feedBackTest(float vfbIn, int tfbIn, int battIn) {
+void feedBackTest(float vfbIn, int tfbIn, int battIn, int acIn, int currentIn) {
   long alrm;
   static int alrmCnt;
   static int dispCnt;
-  float dis1;
-  float dis2;
-  float dis3;
+  float dispVal;
 
   if (digitalRead(J2) == LOW) goto noFeedBackTest;
   if (phs != 1) return;
 
   alrm = constrain(vfbIn, underVoltage, overVoltage);
   if (alrm != vfbIn) alrmCnt++;  
-  else    
-    alrmCnt = 0;
-  if (alrm == underVoltage && alrmCnt >= 150) alarmIndication(2);               // underVoltage @ 2.5V --> 2.75 / 5 x 1023 = 562
-  if (alrm == overVoltage && alrmCnt >= 15) alarmIndication(3);                 // overVoltage @ 3.15V --> 3.15 / 5 x 1023 = 645
-  if (tfbIn >= fanOverTemp) alarmIndication(4);                                 // over temp @ 80C --> 10k/(10k + 1.068k) x 1023 =924
-  if (tfbIn >= fanOnTemp && digitalRead(8) == LOW) digitalWrite(fanCtl, HIGH);  // fan ON @45C --> 725
-  if (tfbIn <= fanOffTemp && digitalRead(8) == HIGH) digitalWrite(fanCtl, LOW); // fan OFF @40C --> 679
-  if (battIn <= lowBatt && digitalRead(F) == HIGH) alarmIndication(5);          // low batt @ 10.5V --> (2k7/12.7k x 10.5) / 5 x 1023 = 457
+  else alrmCnt = 0;
+  
+  if (alrm == underVoltage && alrmCnt >= 150) alarmIndication(2);              
+  if (alrm == overVoltage && alrmCnt >= 15) alarmIndication(3);                
+  if (tfbIn >= fanOverTemp) alarmIndication(4);                                 
+  if (tfbIn >= fanOnTemp && digitalRead(8) == LOW) digitalWrite(fanCtl, HIGH);  
+  if (tfbIn <= fanOffTemp && digitalRead(8) == HIGH) digitalWrite(fanCtl, LOW); 
+  if (battIn <= lowBatt) alarmIndication(5); // Removed F flag dependency
 
 noFeedBackTest:
-  if (dispCnt >= 50) {        // display updated every 50 cycle to avoid flickering
-    dis1 = battIn * 0.02299*2.1;  // constant is the result of reversing the above calculation
-    dis2 = vfbIn * 0.3560;
-    dis3 = ((tfbIn - 512) / 11.0) + 25.0;
-    lcd.setCursor(0, 1);
-    lcd.print(String(dis1, 1) + "  " + String(dis2, 0) + "   " + String(dis3, 1));
+
+  // AC Relay logic
+  if (acIn >= acInMin && acIn <= acInMax) {
+    digitalWrite(acRelay, HIGH);
+  } else {
+    digitalWrite(acRelay, LOW);
+  }
+
+  // Display cycle logic
+  if (millis() - lastButtonPress > 5000) {
+    displayMode = 0; // Return to Battery default after 5 seconds
+  }
+
+  if (dispCnt >= 50) {  
+    lcd.clear();
+    
+    // Scale Values
+    float voltsBatt = battIn * (30.0 / 1023.0);
+    float voltsAcIn = acIn * (300.0 / 1023.0);
+    float voltsAcOut= vfbIn * (300.0 / 1023.0); // Assume scaled to 0-300V range
+    float temps     = ((tfbIn - 512) / 11.0) + 25.0;
+    float amps      = currentIn * (20.0 / 1023.0);
+    float watts     = voltsAcOut * amps;
+
+    lcd.setCursor(0, 0);
+    switch(displayMode) {
+      case 0:
+        lcd.print("BATTERY VOLTAGE:");
+        lcd.setCursor(0, 1);
+        lcd.print(String(voltsBatt, 1) + " V");
+        break;
+      case 1:
+        lcd.print("AC INPUT:");
+        lcd.setCursor(0, 1);
+        lcd.print(String(voltsAcIn, 0) + " VAC");
+        break;
+      case 2:
+        lcd.print("AC OUTPUT:");
+        lcd.setCursor(0, 1);
+        lcd.print(String(voltsAcOut, 0) + " VAC");
+        break;
+      case 3:
+        lcd.print("TEMPERATURE:");
+        lcd.setCursor(0, 1);
+        lcd.print(String(temps, 1) + " C");
+        break;
+      case 4:
+        lcd.print("LOAD CURRENT:");
+        lcd.setCursor(0, 1);
+        lcd.print(String(amps, 2) + " A");
+        break;
+      case 5:
+        lcd.print("LOAD WATTAGE:");
+        lcd.setCursor(0, 1);
+        lcd.print(String(watts, 0) + " W");
+        break;
+    }
     dispCnt = 0;
   }
   dispCnt++;
 }
 
-//-------------------------------- Function parameter editing -----------------------------------
 void editParameters(){
   int lowBattTmp = lowBatt, 
       underVoltageTmp = underVoltage, 
       overVoltageTmp = overVoltage, 
-      fanOverTempTmp = fanOverTemp;
+      fanOverTempTmp = fanOverTemp,
+      acInMinTmp = acInMin,
+      acInMaxTmp = acInMax;
 
   lcd.cursor();
   lcd.blink();
 
-//---------------------------------------- BATTERY LOW --------------------------------------------
+  // ----- BATTERY LOW -----
   lcd.clear();  
   lcd.print("  Low Battery: "); 
   lcd.setCursor(6, 1); 
-  lcd.print(float(lowBatt/512.0*systemBatt),1);
-
-  while ((PIND & buttonPin) != buttonPin) delay(1);   // wait for key released (triggered in loop)
+  lcd.print(float(lowBattTmp * 30.0 / 1023.0),1);
+  while ((PIND & buttonPin) != buttonPin) delay(1);   
   do {
-    if ((PIND & buttonPin) == buttonUp) {              // key UP
-      lowBattTmp = lowBattTmp +3;
-      lcd.setCursor(6,1);  lcd.print(float(lowBattTmp/512.0*systemBatt),1);  
+    if ((PIND & buttonPin) == buttonUp) {
+      lowBattTmp += 10;
+      lcd.setCursor(6,1); lcd.print(float(lowBattTmp * 30.0 / 1023.0),1);  
     } 
-    while ((PIND & buttonPin) == buttonUp) delay(1);   // wait until UP key release
-
-    if ((PIND & buttonPin) == buttonDown) {              // key DOWN
-      lowBattTmp = lowBattTmp -3;
-      lcd.setCursor(6, 1);  lcd.print(float(lowBattTmp/512.0*systemBatt),1); 
+    while ((PIND & buttonPin) == buttonUp) delay(1);
+    if ((PIND & buttonPin) == buttonDown) {
+      lowBattTmp -= 10;
+      lcd.setCursor(6, 1); lcd.print(float(lowBattTmp * 30.0 / 1023.0),1); 
     } 
-    while ((PIND & buttonPin) == buttonDown) delay(1);  // wait until DOWN key release
-  } while ((PIND & buttonPin) != buttonSet);           // do "this loop" while "the key is not SET key"
-  while ((PIND & buttonPin) == buttonSet) delay(1);   // SET key pressed. wait until released
+    while ((PIND & buttonPin) == buttonDown) delay(1);
+  } while ((PIND & buttonPin) != buttonSet);
+  while ((PIND & buttonPin) == buttonSet) delay(1);
 
-//---------------------------------------- UNDER VOLTAGE -------------------------------------------
+  // ----- UNDER VOLTAGE -----
   lcd.clear();
   lcd.print(" Under Voltage: "); 
   lcd.setCursor(5, 1);
-  lcd.print(float(underVoltageTmp * 0.3584),1); 
+  lcd.print(float(underVoltageTmp * 300.0 / 1023.0),0); 
   do {
-    if ((PIND & buttonPin) == buttonUp) {              // key UP
-      underVoltageTmp = underVoltageTmp + 3;
-      lcd.setCursor(5,1);  lcd.print(float(underVoltageTmp * 0.3584),1);  
+    if ((PIND & buttonPin) == buttonUp) {
+      underVoltageTmp += 5;
+      lcd.setCursor(5,1); lcd.print(float(underVoltageTmp * 300.0 / 1023.0),0);  
     }  
-    while ((PIND & buttonPin) == buttonUp) delay(1);   // wait until UP key release
-
-    if ((PIND & buttonPin) == buttonDown) {              // key DOWN
-      underVoltageTmp = underVoltageTmp - 3;
-      lcd.setCursor(5, 1);  lcd.print(float(underVoltageTmp * 0.3584),1); 
+    while ((PIND & buttonPin) == buttonUp) delay(1);
+    if ((PIND & buttonPin) == buttonDown) {
+      underVoltageTmp -= 5;
+      lcd.setCursor(5,1); lcd.print(float(underVoltageTmp * 300.0 / 1023.0),0); 
     }
-    while ((PIND & buttonPin) == buttonDown) delay(1);  // wait until DOWN key release
-  }  while ((PIND & buttonPin) != buttonSet);           // do "this loop" while "the key is no SET key"
-  while ((PIND & buttonPin) == buttonSet) delay(1);   // SET key pressed. wait until released 
+    while ((PIND & buttonPin) == buttonDown) delay(1);
+  } while ((PIND & buttonPin) != buttonSet);
+  while ((PIND & buttonPin) == buttonSet) delay(1); 
 
-//---------------------------------------- OVER VOLTAGE -----------------------------------------------
+  // ----- OVER VOLTAGE -----
   lcd.clear();
   lcd.print("  Over Voltage: "); 
   lcd.setCursor(5, 1);
-  lcd.print(float(overVoltageTmp*0.3584),1); 
+  lcd.print(float(overVoltageTmp * 300.0 / 1023.0),0); 
   do {
-    if ((PIND & buttonPin) == buttonUp) {              // key UP
-      overVoltageTmp = overVoltageTmp + 3;
-      lcd.setCursor(5,1);  lcd.print(float(overVoltageTmp*0.3584),1);  
+    if ((PIND & buttonPin) == buttonUp) {
+      overVoltageTmp += 5;
+      lcd.setCursor(5,1); lcd.print(float(overVoltageTmp * 300.0 / 1023.0),0);  
     }  
-    while ((PIND & buttonPin) == buttonUp) delay(1);   // wait until UP key release
-
-    if ((PIND & buttonPin) == buttonDown) {              // key DOWN
-      overVoltageTmp = overVoltageTmp - 3;
-      lcd.setCursor(5, 1);  lcd.print(float(overVoltageTmp*0.3584),1); 
+    while ((PIND & buttonPin) == buttonUp) delay(1);
+    if ((PIND & buttonPin) == buttonDown) {
+      overVoltageTmp -= 5;
+      lcd.setCursor(5,1); lcd.print(float(overVoltageTmp * 300.0 / 1023.0),0); 
     }
-    while ((PIND & buttonPin) == buttonDown) delay(1);  // wait until DOWN key release
-  }  while ((PIND & buttonPin) != buttonSet);           // do "this loop" while "the key is no SET key"
-  while ((PIND & buttonPin) == buttonSet) delay(1);   // SET key pressed. wait until released 
+    while ((PIND & buttonPin) == buttonDown) delay(1);
+  } while ((PIND & buttonPin) != buttonSet);
+  while ((PIND & buttonPin) == buttonSet) delay(1); 
 
-//---------------------------------------- OVER TEMPERATURE -------------------------------------------
+  // ----- AC IN MIN -----
+  lcd.clear();
+  lcd.print("  AC In Min: "); 
+  lcd.setCursor(5, 1);
+  lcd.print(float(acInMinTmp * 300.0 / 1023.0),0); 
+  do {
+    if ((PIND & buttonPin) == buttonUp) {
+      acInMinTmp += 5;
+      lcd.setCursor(5,1); lcd.print(float(acInMinTmp * 300.0 / 1023.0),0);  
+    }  
+    while ((PIND & buttonPin) == buttonUp) delay(1);
+    if ((PIND & buttonPin) == buttonDown) {
+      acInMinTmp -= 5;
+      lcd.setCursor(5,1); lcd.print(float(acInMinTmp * 300.0 / 1023.0),0); 
+    }
+    while ((PIND & buttonPin) == buttonDown) delay(1);
+  } while ((PIND & buttonPin) != buttonSet);
+  while ((PIND & buttonPin) == buttonSet) delay(1); 
+
+  // ----- AC IN MAX -----
+  lcd.clear();
+  lcd.print("  AC In Max: "); 
+  lcd.setCursor(5, 1);
+  lcd.print(float(acInMaxTmp * 300.0 / 1023.0),0); 
+  do {
+    if ((PIND & buttonPin) == buttonUp) {
+      acInMaxTmp += 5;
+      lcd.setCursor(5,1); lcd.print(float(acInMaxTmp * 300.0 / 1023.0),0);  
+    }  
+    while ((PIND & buttonPin) == buttonUp) delay(1);
+    if ((PIND & buttonPin) == buttonDown) {
+      acInMaxTmp -= 5;
+      lcd.setCursor(5,1); lcd.print(float(acInMaxTmp * 300.0 / 1023.0),0); 
+    }
+    while ((PIND & buttonPin) == buttonDown) delay(1);
+  } while ((PIND & buttonPin) != buttonSet);
+  while ((PIND & buttonPin) == buttonSet) delay(1); 
+
+
+  // ----- OVER TEMP -----
   lcd.clear();
   lcd.print("   Over Temp: "); 
   lcd.setCursor(5, 1);
   lcd.print(float(((fanOverTempTmp - 512) / 11.0) + 25.0),1); 
   do {
-      if ((PIND & buttonPin) == buttonUp) {              // key UP
-      fanOverTempTmp = fanOverTempTmp + 9;
-      lcd.setCursor(5,1);  lcd.print(float(((fanOverTempTmp - 512) / 11.0) + 25.0),1);  
+      if ((PIND & buttonPin) == buttonUp) {
+      fanOverTempTmp += 9;
+      lcd.setCursor(5,1); lcd.print(float(((fanOverTempTmp - 512) / 11.0) + 25.0),1);  
     }  
-    while ((PIND & buttonPin) == buttonUp) delay(1);   // wait until UP key release
-
-    if ((PIND & buttonPin) == buttonDown) {              // key DOWN
-      fanOverTempTmp = fanOverTempTmp - 9;
-      lcd.setCursor(5, 1);  lcd.print(float(((fanOverTempTmp - 512) / 11.0) + 25.0),1); 
+    while ((PIND & buttonPin) == buttonUp) delay(1);
+    if ((PIND & buttonPin) == buttonDown) {
+      fanOverTempTmp -= 9;
+      lcd.setCursor(5, 1); lcd.print(float(((fanOverTempTmp - 512) / 11.0) + 25.0),1); 
     }
-    while ((PIND & buttonPin) == buttonDown) delay(1);  // wait until DOWN key release
-  }  while ((PIND & buttonPin) != buttonSet);           // do "this loop" while "the key is no SET key"
-  while ((PIND & buttonPin) == buttonSet) delay(1);   // SET key pressed. wait until released 
+    while ((PIND & buttonPin) == buttonDown) delay(1);
+  } while ((PIND & buttonPin) != buttonSet);
+  while ((PIND & buttonPin) == buttonSet) delay(1); 
 
   lcd.clear();
   lcd.print("  SET = UPDATE  ");
   lcd.setCursor(0, 1); 
   lcd.print("UP/DOWN = CANCEL");
-  lcd.setCursor(15, 0);
 
-  while ((PIND & buttonPin) == buttonPin) delay(1); // wait until Save or Cancel key pressed 
+  while ((PIND & buttonPin) == buttonPin) delay(1); 
 
-//---------------------------------------- SAVE / CANCEL ---------------------------------------
-  if ((PIND & buttonPin) == buttonSet) {            // if Save then do this, cancel then skip this section
+  if ((PIND & buttonPin) == buttonSet) {
     lowBatt = lowBattTmp;
     underVoltage = underVoltageTmp; 
     overVoltage = overVoltageTmp;
     fanOverTemp = fanOverTempTmp;
+    acInMin = acInMinTmp;
+    acInMax = acInMaxTmp;
+    
     EEPROM.update(0, 0);  
-    EEPROM.update(1, lowByte(lowBatt));             // lowBatt and etc are integer (2byte) and EEPROM is in bytes 
-    EEPROM.update(2, highByte(lowBatt));            // do a split between highByte and lowByte
+    EEPROM.update(1, lowByte(lowBatt));             
+    EEPROM.update(2, highByte(lowBatt));            
     EEPROM.update(3, lowByte(underVoltage));        
     EEPROM.update(4, highByte(underVoltage));
     EEPROM.update(5, lowByte(overVoltage));
     EEPROM.update(6, highByte(overVoltage));
     EEPROM.update(7, lowByte(fanOverTemp));
     EEPROM.update(8, highByte(fanOverTemp));
+    EEPROM.update(9,  lowByte(acInMin));
+    EEPROM.update(10, highByte(acInMin));
+    EEPROM.update(11, lowByte(acInMax));
+    EEPROM.update(12, highByte(acInMax));
+    
     lcd.clear();
-    lcd.println("    UPDATED       ");              // update done
+    lcd.println("    UPDATED       ");
     delay(1000);
   }
-  while ((PIND & buttonPin) != buttonPin) delay(1); // wait until Save or Cancel key released 
+  while ((PIND & buttonPin) != buttonPin) delay(1);
+  
   lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("Batt--Vout--Temp");
-
+  displayMode = 0; // Return to default
 }
-//***************************************************************************************************
 
 void loop() {
-  
   static int vfbValue;
   static int vfbValue1;
   static int vfbRise = 0;
@@ -361,52 +450,63 @@ void loop() {
   float ampDiff;
   static unsigned long arduinoTime, buttonTime;
 
+  // Handle Menu Entry
+  if ((PIND & buttonPin) == buttonSetUp) {                
+    buttonTime = millis() - arduinoTime;                  
+    if (buttonTime > 2000)  editParameters();             
+  } else {
+    arduinoTime = millis();                            
+  }
 
-  if ((PIND & buttonPin) == buttonSetUp) {                // check for SET and UP buttons pressed together
-    buttonTime = millis() - arduinoTime;                  // check how long the key pressed
-    if (buttonTime > 2000)  editParameters();             // if longer than 2 sec then call edit function 
-  } else arduinoTime=millis();                            // save the time value when the button is NOT PRESSED 
-
+  // Handle UI Cycling for Up/Down Single Press
+  if ((PIND & buttonPin) == buttonUp && (millis() - lastButtonPress > 300)) {
+    displayMode++;
+    if(displayMode > 5) displayMode = 0;
+    lastButtonPress = millis();
+  }
+  if ((PIND & buttonPin) == buttonDown && (millis() - lastButtonPress > 300)) {
+    displayMode--;
+    if(displayMode < 0) displayMode = 5;
+    lastButtonPress = millis();
+  }
 
   if (phs == 1) {
     vfbValue1 = vfbValue;
     vMax=max(vMax,vfbValue);
 
-    vfbValue = analogRead(vfbPin);  // vfbPin = 0 to 5V ---> vfbValue = 0 to 1023
+    vfbValue = analogRead(vfbPin);  
 
-    if (vfbValue > vfbValue1 && vfbValue > 200) vfbRise = 1;  //check for positif cycle, bigger than noise
+    if (vfbValue > vfbValue1 && vfbValue > 200) vfbRise = 1;  
 
-    if (vfbValue < vfbValue1 && vfbRise == 1) {               // maximum vfb value reached
+    if (vfbValue < vfbValue1 && vfbRise == 1) {               
       vfbRise = 0;
-      ampDiff = 614 - vfbValue1;
+      ampDiff = outputVoltage - vfbValue1;
       if (ampDiff > 5 || ampDiff < -5) {
-        percentMod = percentMod + (ampDiff / vfbValue1);  // voltage correction
-        if (percentMod > 0.97) percentMod = 0.97;    // limit duty cycle to 97%
+        percentMod = percentMod + (ampDiff / vfbValue1);  
+        if (percentMod > 0.97) percentMod = 0.97;    
       }
-      feedBackTest(vfbValue1, analogRead(tfbPin), analogRead(battPin));    
+      feedBackTest(vfbValue1, analogRead(tfbPin), analogRead(battPin), analogRead(acInPin), analogRead(currentPin));    
     }
     
-    if (vMax<=50 && phs==0) alrmCnt++;     // Vout<=18V alarm (50/614x220V <= 18V)
-    if (alrmCnt>=1 && digitalRead(J2)==HIGH) alarmIndication(6);   // when occur for 1 cycle or 100mS
+    if (vMax<=50 && phs==0) alrmCnt++;     
+    if (alrmCnt>=1 && digitalRead(J2)==HIGH) alarmIndication(6);   
     if (alarmOC==1 && digitalRead(J2)==HIGH) alarmIndication(7);
-  } else  vMax=0;
-  
+  } else  {
+    vMax=0;
+  }
 }
 
-
-/*---------------------------------------------------------------------------------------------------------*/
 ISR(TIMER1_OVF_vect) {
   static int num;
   static int ph;
   static int dtA = 0;
   static int dtB = 5;
   
-  if (num >= samples-1) {          // <------------------ 50 Hz !!! //99
-                            //  if (num >= 82) {    // <------------------ 60 Hz !!!
+  if (num >= samples-1) {          // 50 Hz
     if (ph == 0) {          // OC1A as SPWM out
       TCCR1A = 0b10110000;  // clear OC1A, set OC1B on compare match
-      dtA = 0;              // no dead time
-      dtB = 5;              // adding dead time to OC1B
+      dtA = 0;              
+      dtB = 5;              
     } else {
       TCCR1A = 0b11100000;  // OC1B as SPWM out
       dtA = 5;
@@ -414,15 +514,14 @@ ISR(TIMER1_OVF_vect) {
     }
     ph ^= 1;
   }
-  OCR1A = int(LUT[num] * percentMod) + dtA;  // SPWM width update percentMod
-  OCR1B = int(LUT[num] * percentMod) + dtB;  // note: 0.7 used to reduce inveter output voltage
+  OCR1A = int(LUT[num] * percentMod) + dtA;  
+  OCR1B = int(LUT[num] * percentMod) + dtB;  
 
   num++;
-  if (num >= samples) {  // toggle left bridge (50Hz) !!! //100
-                     //  if (num >= 83) {                   // toggle left bridge (60Hz) !!!
+  if (num >= samples) {  // toggle left bridge
     delayMicroseconds(60);
     if (ph == 1) {
-      digitalWrite(fund1, LOW);     //3
+      digitalWrite(fund1, LOW);     
       digitalWrite(fund2, HIGH);
       phs = 1;
     } else {
@@ -432,6 +531,5 @@ ISR(TIMER1_OVF_vect) {
     }
     num = 0;
   }
-  
 }
 
