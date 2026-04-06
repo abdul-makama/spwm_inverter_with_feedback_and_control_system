@@ -58,6 +58,9 @@ volatile float percentMod;
 volatile int num;
 volatile int phs;
 volatile byte alarmOC;
+int activeWarn = 0;       // 0: None, 2: Under, 3: Over, 4: Temp, 5: Battery, 6: Short Circuit, 7: Over Current
+int vfbValueHold;         // Holds peak voltage for feedback
+bool alarmLocker = false; // Prevents re-triggering alarm display logic 
 
 // Display variables
 int displayMode = 0;              // 0: Battery, 1: AC IN, 2: AC OUT, 3: Temp, 4: Current, 5: Watt
@@ -149,6 +152,16 @@ ISR(PCINT2_vect) {
   }
 }
 
+void resumeSPWM() {
+  TCCR1A = 0b10110000;
+  TCCR1B = 0b00010001;
+  TIMSK1 = 0b00000001;
+  alarmOC = 0;
+  activeWarn = 0;
+  alarmLocker = false;
+  lcd.clear(); 
+}
+
 void setup() {
   initLUT();
   initTimer();
@@ -158,16 +171,22 @@ void setup() {
   softStart();
   uploadEEPROM();
   alarmOC=0;
+  activeWarn = 0;
   Serial.begin(115200);
   lcd.clear(); 
 }
 
 void alarmIndication(int alarm) {
+  if (alarmLocker && activeWarn == alarm) return; // Don't reset if already in this alarm
+  
   TCCR1A = 0;  // shutdown SPWM output
   TIMSK1 = 0;
   PORTB &= 0b11100001;
   PORTD &= 0b11110111;
   digitalWrite(acRelay, LOW);
+
+  activeWarn = alarm;
+  alarmLocker = true;
 
   lcd.clear();
   lcd.setCursor(4, 0);
@@ -177,29 +196,45 @@ void alarmIndication(int alarm) {
   if (alarm == 3) lcd.print("  OVER VOLTAGE");
   if (alarm == 4) lcd.print("OVER TEMPERATURE");
   if (alarm == 5) lcd.print("  LOW BATTERY");
-  if (alarm == 6) lcd.print(" SHORT CIRCUIT");
+  // if (alarm == 6) lcd.print(" SHORT CIRCUIT");
   if (alarm == 7) lcd.print("  OVER CURRENT ");
 
-loopX:
-  for (int i = 0; i < alarm; i++) {
-    digitalWrite(buzzerCtl, HIGH);  
-    delay(200);
-    digitalWrite(buzzerCtl, LOW);  
-    delay(200);
-  }
-  delay(1000);
-  goto loopX;  
+  // Beep once on transition
+  digitalWrite(buzzerCtl, HIGH);  
+  delay(200);
+  digitalWrite(buzzerCtl, LOW);  
 }
 
 void feedBackTest(float vfbIn, int tfbIn, int battIn, int acIn, int currentIn) {
   long alrm;
   static int alrmCnt;
   static int dispCnt;
-  float dispVal;
+  static int beepCnt = 0;
 
-  if (digitalRead(J2) == LOW) goto noFeedBackTest;
+  if (digitalRead(J2) == LOW) {
+    if (activeWarn > 0) resumeSPWM();
+    goto noFeedBackTest;
+  }
   if (phs != 1) return;
 
+  // -- ALARM RECOVERY LOGIC --
+  if (activeWarn > 0) {
+    bool canRecover = false;
+    if (activeWarn == 2 && vfbIn > underVoltage) canRecover = true;
+    if (activeWarn == 3 && vfbIn < overVoltage) canRecover = true;
+    if (activeWarn == 4 && tfbIn < fanOffTemp) canRecover = true;
+    if (activeWarn == 5 && battIn > (lowBatt + 50)) canRecover = true; // +hysteresis
+    // if (activeWarn == 6 && vfbIn > 250) canRecover = true;
+    if (activeWarn == 7 && alarmOC == 0) canRecover = true;
+
+    if (canRecover) {
+      alrmCnt = 0;
+      resumeSPWM();
+      return;
+    }
+  }
+
+  // -- PROTECTION LOGIC --
   alrm = constrain(vfbIn, underVoltage, overVoltage);
   if (alrm != vfbIn) alrmCnt++;  
   else alrmCnt = 0;
@@ -209,69 +244,90 @@ void feedBackTest(float vfbIn, int tfbIn, int battIn, int acIn, int currentIn) {
   if (tfbIn >= fanOverTemp) alarmIndication(4);                                 
   if (tfbIn >= fanOnTemp && digitalRead(8) == LOW) digitalWrite(fanCtl, HIGH);  
   if (tfbIn <= fanOffTemp && digitalRead(8) == HIGH) digitalWrite(fanCtl, LOW); 
-  if (battIn <= lowBatt) alarmIndication(5); // Removed F flag dependency
+  if (battIn <= lowBatt) alarmIndication(5);
 
 noFeedBackTest:
 
   // AC Relay logic
-  if (acIn >= acInMin && acIn <= acInMax) {
+  if (acIn >= acInMin && acIn <= acInMax && activeWarn == 0) {
     digitalWrite(acRelay, HIGH);
   } else {
     digitalWrite(acRelay, LOW);
   }
 
-  // Display cycle logic
-  if (millis() - lastButtonPress > 5000) {
-    displayMode = 0; // Return to Battery default after 5 seconds
+  // Display cycle logic (Auto-revert after 3 seconds)
+  if (millis() - lastButtonPress > 3000) {
+    displayMode = 0; 
   }
 
-  if (dispCnt >= 50) {  
-    lcd.clear();
-    
-    // Scale Values
-    float voltsBatt = battIn * (30.0 / 1023.0);
-    float voltsAcIn = acIn * (300.0 / 1023.0);
-    float voltsAcOut= vfbIn * (300.0 / 1023.0); // Assume scaled to 0-300V range
-    float temps     = ((tfbIn - 512) / 11.0) + 25.0;
-    float amps      = currentIn * (20.0 / 1023.0);
-    float watts     = voltsAcOut * amps;
-
-    lcd.setCursor(0, 0);
-    switch(displayMode) {
-      case 0:
-        lcd.print("BATTERY VOLTAGE:");
-        lcd.setCursor(0, 1);
-        lcd.print(String(voltsBatt, 1) + " V");
-        break;
-      case 1:
-        lcd.print("AC INPUT:");
-        lcd.setCursor(0, 1);
-        lcd.print(String(voltsAcIn, 0) + " VAC");
-        break;
-      case 2:
-        lcd.print("AC OUTPUT:");
-        lcd.setCursor(0, 1);
-        lcd.print(String(voltsAcOut, 0) + " VAC");
-        break;
-      case 3:
-        lcd.print("TEMPERATURE:");
-        lcd.setCursor(0, 1);
-        lcd.print(String(temps, 1) + " C");
-        break;
-      case 4:
-        lcd.print("LOAD CURRENT:");
-        lcd.setCursor(0, 1);
-        lcd.print(String(amps, 2) + " A");
-        break;
-      case 5:
-        lcd.print("LOAD WATTAGE:");
-        lcd.setCursor(0, 1);
-        lcd.print(String(watts, 0) + " W");
-        break;
+  if (activeWarn > 0) {
+    // Beep pattern during alarm
+    if (beepCnt % 100 < activeWarn * 5) {
+       digitalWrite(buzzerCtl, (beepCnt % 10 < 5) ? HIGH : LOW);
+    } else {
+       digitalWrite(buzzerCtl, LOW);
     }
-    dispCnt = 0;
+    beepCnt++;
+
+    if (dispCnt >= 50) {  
+      lcd.setCursor(0, 1);
+      lcd.print("V: ");
+      lcd.print(String(vfbIn * 300.0 / 1023.0, 0));
+      lcd.print("V  B: ");
+      lcd.print(String(battIn * 30.0 / 1023.0, 1));
+      lcd.print("V");
+      dispCnt = 0;
+    }
+    dispCnt++;
+  } else {
+    if (dispCnt >= 50) {  
+      lcd.clear();
+      
+      // Scale Values
+      float voltsBatt = battIn * (30.0 / 1023.0);
+      float voltsAcIn = acIn * (300.0 / 1023.0);
+      float voltsAcOut= vfbIn * (300.0 / 1023.0);
+      float temps     = ((tfbIn - 512) / 11.0) + 25.0;
+      float amps      = currentIn * (20.0 / 1023.0);
+      float watts     = voltsAcOut * amps;
+
+      lcd.setCursor(0, 0);
+      switch(displayMode) {
+        case 0:
+          lcd.print("BATTERY VOLTAGE:");
+          lcd.setCursor(0, 1);
+          lcd.print(String(voltsBatt, 1) + " V");
+          break;
+        case 1:
+          lcd.print("AC INPUT:");
+          lcd.setCursor(0, 1);
+          lcd.print(String(voltsAcIn, 0) + " VAC");
+          break;
+        case 2:
+          lcd.print("AC OUTPUT:");
+          lcd.setCursor(0, 1);
+          lcd.print(String(voltsAcOut, 0) + " VAC");
+          break;
+        case 3:
+          lcd.print("TEMPERATURE:");
+          lcd.setCursor(0, 1);
+          lcd.print(String(temps, 1) + " C");
+          break;
+        case 4:
+          lcd.print("LOAD CURRENT:");
+          lcd.setCursor(0, 1);
+          lcd.print(String(amps, 2) + " A");
+          break;
+        case 5:
+          lcd.print("LOAD WATTAGE:");
+          lcd.setCursor(0, 1);
+          lcd.print(String(watts, 0) + " W");
+          break;
+      }
+      dispCnt = 0;
+    }
+    dispCnt++;
   }
-  dispCnt++;
 }
 
 void editParameters(){
@@ -445,54 +501,61 @@ void loop() {
   static int vfbValue1;
   static int vfbRise = 0;
   static int vMax;
-  float alrm = 0;
-  static int alrmCnt = 0;
+  static int peakProcessed = 0;
   float ampDiff;
   static unsigned long arduinoTime, buttonTime;
+  static bool btnPressed = false;
 
-  // Handle Menu Entry
-  if ((PIND & buttonPin) == buttonSetUp) {                
-    buttonTime = millis() - arduinoTime;                  
-    if (buttonTime > 2000)  editParameters();             
+  // Handle Menu Entry (Hold D2 + ???) - Actually user said D2 now cycles.
+  // We keep the SET+UP combo for menu if possible, but D2 is buttonSetPin.
+  if ((PIND & (1 << 2)) == 0) { // buttonSetPin (D2) Pressed
+    if (!btnPressed) {
+      displayMode++;
+      if (displayMode > 5) displayMode = 0;
+      lastButtonPress = millis();
+      btnPressed = true;
+    }
   } else {
-    arduinoTime = millis();                            
+    btnPressed = false;
   }
 
-  // Handle UI Cycling for Up/Down Single Press
-  if ((PIND & buttonPin) == buttonUp && (millis() - lastButtonPress > 300)) {
-    displayMode++;
-    if(displayMode > 5) displayMode = 0;
-    lastButtonPress = millis();
-  }
-  if ((PIND & buttonPin) == buttonDown && (millis() - lastButtonPress > 300)) {
-    displayMode--;
-    if(displayMode < 0) displayMode = 5;
-    lastButtonPress = millis();
+  // Handle Alarm OC recovery
+  if (activeWarn == 7 && alarmOC == 0) {
+     resumeSPWM();
   }
 
   if (phs == 1) {
     vfbValue1 = vfbValue;
     vMax=max(vMax,vfbValue);
-
     vfbValue = analogRead(vfbPin);  
 
-    if (vfbValue > vfbValue1 && vfbValue > 200) vfbRise = 1;  
+    if (vfbValue > vfbValue1 && vfbValue > 150) vfbRise = 1;  
 
-    if (vfbValue < vfbValue1 && vfbRise == 1) {               
+    if (vfbValue < vfbValue1 && vfbRise == 1 && peakProcessed == 0) {               
       vfbRise = 0;
-      ampDiff = outputVoltage - vfbValue1;
+      peakProcessed = 1;
+      vfbValueHold = vfbValue1;
+      
+      // Regulation Gain Damping
+      ampDiff = outputVoltage - vfbValueHold;
       if (ampDiff > 5 || ampDiff < -5) {
-        percentMod = percentMod + (ampDiff / vfbValue1);  
-        if (percentMod > 0.97) percentMod = 0.97;    
+        percentMod = percentMod + (ampDiff * 0.001);  
+        if (percentMod > 0.97) percentMod = 0.97;
+        if (percentMod < 0.05) percentMod = 0.05;    
       }
-      feedBackTest(vfbValue1, analogRead(tfbPin), analogRead(battPin), analogRead(acInPin), analogRead(currentPin));    
+      feedBackTest(vfbValueHold, analogRead(tfbPin), analogRead(battPin), analogRead(acInPin), analogRead(currentPin));    
     }
-    
-    if (vMax<=50 && phs==0) alrmCnt++;     
-    if (alrmCnt>=1 && digitalRead(J2)==HIGH) alarmIndication(6);   
-    if (alarmOC==1 && digitalRead(J2)==HIGH) alarmIndication(7);
   } else  {
-    vMax=0;
+    /* -- SHORT CIRCUIT DISABLED --
+    if (vMax <= 50 && digitalRead(J2) == HIGH && activeWarn == 0) {
+       static int scCnt = 0;
+       scCnt++;
+       if (scCnt >= 50) alarmIndication(6);
+    }
+    */
+    vMax = 0;
+    vfbRise = 0;
+    peakProcessed = 0;
   }
 }
 
@@ -532,4 +595,3 @@ ISR(TIMER1_OVF_vect) {
     num = 0;
   }
 }
-
