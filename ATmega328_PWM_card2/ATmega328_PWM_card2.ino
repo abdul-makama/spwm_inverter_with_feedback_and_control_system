@@ -41,19 +41,18 @@ const int fMod = 50,
           samples= (10000/fMod)/2;
 const float deg=180.0/samples;
 
-// 24V System Default Parameters
-volatile int fanOnTemp=800,         // fan ON @45C
-          fanOffTemp =679,          // fan OFF @40C
-          fanOverTemp=924,          // over temp @ 80C
-          underVoltage = 462,       // AC output low
-          outputVoltage = 614,      // AC output target peak (1023 = 5V scaled AC peak. Assume ~3V target for 220V)
-          overVoltage = 645,        // AC output high
-          lowBatt = 430,            // 21V for 24V system (assuming 30V max = 1023, 21V = 716. Wait, old scaling 12.7k/2k7. Let's use abstract scale: 512 = 12V, so 24V sys = 1024? Keep 0-1023 mapped to 0-30V: 21V = 1023*21/30 = 716) 
-          fullBatt = 920,           // 27V for 24V System.
+// 220V / 24V System Parameters
+volatile int fanOnTemp=716,         // fan ON @70C (Assume 1023=100C)
+          fanOffTemp =614,          // fan OFF @60C
+          fanOverTemp=818,          // over temp @80C
+          underVoltage = 631,       // 185VAC Output
+          outputVoltage = 750,      // 220VAC Target
+          overVoltage = 818,        // 240VAC Output
+          lowBatt = 733,            // 21.5V (Assuming 1023=30V)
+          fullBatt = 955,           // 28V
           systemBatt = 24,          // 24V system
-          acInMin = 511,            // 150V based on 0-5V = 0-300V (150/300 * 1023 = 511)
-          acInMax = 1023;           // 300V 
-
+          acInMin = 631,            // 185VAC Input
+          acInMax = 818;            // 240VAC Input
 volatile float percentMod;
 volatile int num;
 volatile int phs;
@@ -101,7 +100,8 @@ void initPort(){
   pinMode(acRelay, OUTPUT);
   digitalWrite(acRelay, LOW);
   
-  pinMode(ocPin, INPUT_PULLUP); // External LM393 Overcurrent is open collector
+  // D6 (ocPin) is External OC Interrupt (LM393 Open Collector)
+  pinMode(ocPin, INPUT_PULLUP); 
 }
 
 void welcomeScreen(){
@@ -153,6 +153,7 @@ ISR(PCINT2_vect) {
 }
 
 void resumeSPWM() {
+  if (percentMod < 0.4) percentMod = 0.5; // Instant ramp to healthy start point
   TCCR1A = 0b10110000;
   TCCR1B = 0b00010001;
   TIMSK1 = 0b00000001;
@@ -177,13 +178,17 @@ void setup() {
 }
 
 void alarmIndication(int alarm) {
-  if (alarmLocker && activeWarn == alarm) return; // Don't reset if already in this alarm
+  if (alarmLocker && activeWarn == alarm) return; 
   
-  TCCR1A = 0;  // shutdown SPWM output
-  TIMSK1 = 0;
-  PORTB &= 0b11100001;
-  PORTD &= 0b11110111;
-  digitalWrite(acRelay, LOW);
+  if (alarm != 2 && alarm != 3) {
+    // Hard shutdown for anything other than voltage calibration faults
+    TCCR1A = 0;  
+    TIMSK1 = 0;
+    PORTB &= 0b11100001;
+    PORTD &= 0b11110111;
+  }
+  
+  digitalWrite(acRelay, LOW); // Always disconnect load during alarm
 
   activeWarn = alarm;
   alarmLocker = true;
@@ -196,12 +201,12 @@ void alarmIndication(int alarm) {
   if (alarm == 3) lcd.print("  OVER VOLTAGE");
   if (alarm == 4) lcd.print("OVER TEMPERATURE");
   if (alarm == 5) lcd.print("  LOW BATTERY");
-  // if (alarm == 6) lcd.print(" SHORT CIRCUIT");
+  if (alarm == 6) lcd.print(" SHORT CIRCUIT");
   if (alarm == 7) lcd.print("  OVER CURRENT ");
 
-  // Beep once on transition
+  // Initial long beep
   digitalWrite(buzzerCtl, HIGH);  
-  delay(200);
+  delay(300);
   digitalWrite(buzzerCtl, LOW);  
 }
 
@@ -220,17 +225,22 @@ void feedBackTest(float vfbIn, int tfbIn, int battIn, int acIn, int currentIn) {
   // -- ALARM RECOVERY LOGIC --
   if (activeWarn > 0) {
     bool canRecover = false;
-    if (activeWarn == 2 && vfbIn > underVoltage) canRecover = true;
-    if (activeWarn == 3 && vfbIn < overVoltage) canRecover = true;
+    // Voltage recovery: System is in diagnostic mode (SPWM is ACTIVE)
+    if (activeWarn == 2 && vfbIn >= (underVoltage + 10)) canRecover = true; 
+    if (activeWarn == 3 && vfbIn <= (overVoltage - 10)) canRecover = true;
     if (activeWarn == 4 && tfbIn < fanOffTemp) canRecover = true;
-    if (activeWarn == 5 && battIn > (lowBatt + 50)) canRecover = true; // +hysteresis
-    // if (activeWarn == 6 && vfbIn > 250) canRecover = true;
+    if (activeWarn == 5 && battIn > (lowBatt + 20)) canRecover = true; 
     if (activeWarn == 7 && alarmOC == 0) canRecover = true;
 
     if (canRecover) {
       alrmCnt = 0;
       resumeSPWM();
       return;
+    }
+    
+    // Diagnostic Mode: Hold SPWM at safe level during voltage alarms to allow sensor reading
+    if (activeWarn == 2 || activeWarn == 3) {
+      percentMod = 0.4; 
     }
   }
 
@@ -242,14 +252,14 @@ void feedBackTest(float vfbIn, int tfbIn, int battIn, int acIn, int currentIn) {
   if (alrm == underVoltage && alrmCnt >= 150) alarmIndication(2);              
   if (alrm == overVoltage && alrmCnt >= 15) alarmIndication(3);                
   if (tfbIn >= fanOverTemp) alarmIndication(4);                                 
-  if (tfbIn >= fanOnTemp && digitalRead(8) == LOW) digitalWrite(fanCtl, HIGH);  
-  if (tfbIn <= fanOffTemp && digitalRead(8) == HIGH) digitalWrite(fanCtl, LOW); 
+  if (tfbIn >= fanOnTemp && digitalRead(fanCtl) == LOW) digitalWrite(fanCtl, HIGH);  
+  if (tfbIn <= fanOffTemp && digitalRead(fanCtl) == HIGH) digitalWrite(fanCtl, LOW); 
   if (battIn <= lowBatt) alarmIndication(5);
 
 noFeedBackTest:
 
-  // AC Relay logic
-  if (acIn >= acInMin && acIn <= acInMax && activeWarn == 0) {
+  // AC Relay logic (Bypass) - Decoupled from Inverter Alarms
+  if (acIn >= acInMin && acIn <= acInMax) {
     digitalWrite(acRelay, HIGH);
   } else {
     digitalWrite(acRelay, LOW);
@@ -261,9 +271,9 @@ noFeedBackTest:
   }
 
   if (activeWarn > 0) {
-    // Beep pattern during alarm
-    if (beepCnt % 100 < activeWarn * 5) {
-       digitalWrite(buzzerCtl, (beepCnt % 10 < 5) ? HIGH : LOW);
+    // Persistent beeping (50% duty cycle)
+    if (beepCnt % 40 < 20) {
+       digitalWrite(buzzerCtl, HIGH);
     } else {
        digitalWrite(buzzerCtl, LOW);
     }
@@ -271,11 +281,10 @@ noFeedBackTest:
 
     if (dispCnt >= 50) {  
       lcd.setCursor(0, 1);
-      lcd.print("V: ");
-      lcd.print(String(vfbIn * 300.0 / 1023.0, 0));
-      lcd.print("V  B: ");
-      lcd.print(String(battIn * 30.0 / 1023.0, 1));
-      lcd.print("V");
+      lcd.print("V:"); lcd.print(String(vfbIn * 300.0 / 1023.0, 0));
+      lcd.print("V B:"); lcd.print(String(battIn * 30.0 / 1023.0, 1));
+      lcd.print("V T:"); lcd.print(String(tfbIn * 100.0 / 1023.0, 0));
+      lcd.print("C");
       dispCnt = 0;
     }
     dispCnt++;
@@ -287,7 +296,7 @@ noFeedBackTest:
       float voltsBatt = battIn * (30.0 / 1023.0);
       float voltsAcIn = acIn * (300.0 / 1023.0);
       float voltsAcOut= vfbIn * (300.0 / 1023.0);
-      float temps     = ((tfbIn - 512) / 11.0) + 25.0;
+      float temps     = (tfbIn * 100.0 / 1023.0); // 0-100C mapping
       float amps      = currentIn * (20.0 / 1023.0);
       float watts     = voltsAcOut * amps;
 
